@@ -25,9 +25,9 @@ def normalized_api_key(raw: str | None) -> str | None:
 
     A blank value counts as none rather than raising: it holds no key material
     to leak, and a compose `${VAR}` whose variable is absent delivers "", so
-    treating blank as fatal would crash-loop a keyless deployment over a value
-    that cannot hurt anyone. Callers that run once report it; this function
-    does not log, so that repeated calls cannot spam.
+    treating blank as fatal would crash-loop a keyless deployment. Callers that
+    run once report it; this function does not log, so repeated calls cannot
+    spam.
 
     Raises:
         InvalidAPIKey: a value is configured that cannot be sent at all.

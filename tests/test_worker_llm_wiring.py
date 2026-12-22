@@ -76,10 +76,6 @@ class TestBuildLlmClient:
         configured: str,
         expected: str | None,
     ) -> None:
-        """Calling the parse is not the same as using its result: a sink that
-        validated and then forwarded the raw value passed every earlier test,
-        because they only ever gave it a key that raises.
-        """
         seen: dict[str, Any] = {}
 
         class FakeLLMClient:
@@ -178,7 +174,7 @@ class TestMainThreadsTheKey:
         return seen
 
     def test_the_env_key_reaches_both_config_and_the_client(
-        self, monkeypatch: pytest.MonkeyPatch
+        self, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
     ) -> None:
         seen = self._run_main(monkeypatch, "sk-main")
 
@@ -188,11 +184,12 @@ class TestMainThreadsTheKey:
         assert exit_info.value.code == 0
         assert seen["config"].llm_api_key == "sk-main"
         assert seen["api_key"] == "sk-main"
+        assert "set but blank" not in capsys.readouterr().err
 
     def test_no_key_stays_none_end_to_end(
-        self, monkeypatch: pytest.MonkeyPatch
+        self, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
     ) -> None:
-        """A keyless ollama endpoint must still start."""
+        """A keyless ollama endpoint must still start, and say nothing."""
         seen = self._run_main(monkeypatch, None)
 
         with pytest.raises(SystemExit) as exit_info:
@@ -201,6 +198,9 @@ class TestMainThreadsTheKey:
         assert exit_info.value.code == 0
         assert seen["config"].llm_api_key is None
         assert seen["api_key"] is None
+        # Absent, not just present-when-blank: without this, dropping either
+        # conjunct of main()'s blank test survives the whole suite.
+        assert "set but blank" not in capsys.readouterr().err
 
     def test_an_unsendable_key_exits_instead_of_running_unauthenticated(
         self,
@@ -222,8 +222,7 @@ class TestMainThreadsTheKey:
         # capture_logs collects nothing here.
         streams = capsys.readouterr()
         assert "cannot be sent in a header" in streams.err
-        # Both streams: a key printed to stdout leaks just as well, and
-        # asserting only on .err let that mutant survive.
+        # Both streams: a key printed to stdout leaks just as well.
         assert "sk-main" not in streams.err + streams.out
         assert "X-Evil" not in streams.err + streams.out
 

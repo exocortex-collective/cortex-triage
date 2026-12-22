@@ -26,6 +26,12 @@ def _no_ambient_llm_endpoint(monkeypatch: pytest.MonkeyPatch) -> None:
     """
     monkeypatch.setattr(similarity, "LLM_URL", None)
     monkeypatch.setattr(similarity, "LLM_API_KEY", None)
+    # A fresh logger per test. configure_logging() sets
+    # cache_logger_on_first_use, so once a worker.main() test has run, this
+    # module's logger binds to whichever LogCapture was active first and every
+    # later capture_logs() block sees nothing. Alphabetical collection hid it:
+    # 10 of 10 shuffled orderings failed.
+    monkeypatch.setattr(similarity, "logger", structlog.get_logger())
 
 
 class TestMatchSubject:
@@ -603,9 +609,6 @@ class TestAppleMerchantLLMAuth:
     def test_a_blank_key_sends_no_authorization_header(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """Blank counts as unset here. The worker reports it once at startup;
-        warning from this leg would repeat on every receipt.
-        """
         sent = self._capture(monkeypatch, 200, "   ")
 
         _extract_apple_merchant(self.BODY)

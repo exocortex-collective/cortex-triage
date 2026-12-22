@@ -2159,8 +2159,6 @@ def main() -> None:
         logger.error(f"{exc}")
         sys.exit(1)
     if llm_api_key is None and llm_api_key_raw is not None:
-        # Reported once, here, rather than from inside the parse: the parse
-        # also runs per request on the similarity leg.
         logger.warning("LLM_API_KEY is set but blank; treating it as unset")
 
     required_vars = [
