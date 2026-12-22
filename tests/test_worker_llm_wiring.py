@@ -65,6 +65,33 @@ class TestBuildLlmClient:
 
         assert seen == {}
 
+    @pytest.mark.parametrize(
+        ("configured", "expected"),
+        [("  sk-padded  ", "sk-padded"), ("   ", None), ("", None)],
+        ids=["padded", "spaces", "empty"],
+    )
+    def test_the_sink_uses_the_parsed_key_not_the_raw_one(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        configured: str,
+        expected: str | None,
+    ) -> None:
+        """Calling the parse is not the same as using its result: a sink that
+        validated and then forwarded the raw value passed every earlier test,
+        because they only ever gave it a key that raises.
+        """
+        seen: dict[str, Any] = {}
+
+        class FakeLLMClient:
+            def __init__(self, base_url: str, api_key: str | None = None) -> None:
+                seen["api_key"] = api_key
+
+        monkeypatch.setattr(worker, "LLMClient", FakeLLMClient)
+
+        worker.build_llm_client(_config(llm_api_key=configured))
+
+        assert seen["api_key"] == expected
+
     def test_absent_key_stays_absent(self, monkeypatch: pytest.MonkeyPatch) -> None:
         """No key must mean no header, not an empty one: ollama needs none."""
         seen: dict[str, Any] = {}
@@ -193,10 +220,12 @@ class TestMainThreadsTheKey:
         # Real stderr, not structlog.testing.capture_logs: main() calls
         # configure_logging(), which replaces the processor chain, so
         # capture_logs collects nothing here.
-        written = capsys.readouterr().err
-        assert "cannot be sent in a header" in written
-        assert "sk-main" not in written
-        assert "X-Evil" not in written
+        streams = capsys.readouterr()
+        assert "cannot be sent in a header" in streams.err
+        # Both streams: a key printed to stdout leaks just as well, and
+        # asserting only on .err let that mutant survive.
+        assert "sk-main" not in streams.err + streams.out
+        assert "X-Evil" not in streams.err + streams.out
 
     @pytest.mark.parametrize("blank", ["", "   "], ids=["empty", "spaces"])
     def test_a_blank_key_starts_unauthenticated_and_says_so_once(
