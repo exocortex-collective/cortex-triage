@@ -10,7 +10,7 @@ import threading
 import time
 from collections.abc import Iterator
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, timedelta
 from typing import Any
 
@@ -68,6 +68,7 @@ from triage.services.lifecycle import (
     check_maintenance_needed,
     run_lifecycle_maintenance,
 )
+from triage.services.llm_credential import InvalidAPIKey, normalized_api_key
 from triage.services.patterns import (
     PATTERN_ACTIVATION_COUNT,
     add_email_to_pattern,
@@ -128,10 +129,22 @@ class Config:
     postgres_port: int
     postgres_db: str
     postgres_user: str
-    postgres_password: str
+    postgres_password: str = field(repr=False)
     duckdb_api_url: str
     llm_url: str
     gmail_token_path: str
+    # Sent as "Authorization: Bearer <key>" by LLMClient on this path;
+    # similarity.py reads LLM_API_KEY itself. None for an endpoint that needs
+    # none (ollama direct); required behind the LiteLLM proxy.
+    #
+    # NOT a data boundary. The deployed key reaches every model the proxy
+    # serves, cloud ones included (Devon's call, 2026-12-22). Three things pick
+    # a model: the triage CONFIG, and similarity.py's LLM_MODEL and
+    # OLLAMA_MODEL env vars, which bypass it. A cloud model named in the
+    # config would receive mail; named in those env vars it would receive the
+    # first |-delimited line of an Apple receipt body, which is not
+    # length-bounded. See triage-1780 and triage-99d0.
+    llm_api_key: str | None = field(default=None, repr=False)
     batch_size: int = 100
     poll_interval: int = 5  # seconds between queue polls when empty
     signal_poll_interval: int = (
@@ -162,6 +175,14 @@ BATCH_SECONDS = 60
 
 # How long the convergence scan skips an email after a transient LLM failure.
 CONVERGENCE_RETRY_AFTER = timedelta(hours=1)
+
+
+def build_llm_client(config: Config) -> LLMClient:
+    """Where Config's key reaches LLMClient. similarity.py reads the env itself.
+
+    Parses again because a Config can be built without main().
+    """
+    return LLMClient(config.llm_url, api_key=normalized_api_key(config.llm_api_key))
 
 
 class GmailClient:
@@ -2129,6 +2150,16 @@ def main() -> None:
     # All config from environment
     # Support both LLM_URL (new) and OLLAMA_URL (legacy)
     llm_url = os.environ.get("LLM_URL") or os.environ.get("OLLAMA_URL")
+    # Fatal here, a warning on similarity.py's optional leg. A blank value is
+    # not fatal -- see normalized_api_key.
+    llm_api_key_raw = os.environ.get("LLM_API_KEY")
+    try:
+        llm_api_key = normalized_api_key(llm_api_key_raw)
+    except InvalidAPIKey as exc:
+        logger.error(f"{exc}")
+        sys.exit(1)
+    if llm_api_key is None and llm_api_key_raw is not None:
+        logger.warning("LLM_API_KEY is set but blank; treating it as unset")
 
     required_vars = [
         "POSTGRES_HOST",
@@ -2165,6 +2196,7 @@ def main() -> None:
         postgres_password=os.environ["POSTGRES_PASSWORD"],
         duckdb_api_url=os.environ["DUCKDB_API_URL"],
         llm_url=llm_url,
+        llm_api_key=llm_api_key,
         gmail_token_path=os.environ["GMAIL_TOKEN_PATH"],
         batch_size=args.batch_size,
         enable_convergence=os.environ.get("ENABLE_CONVERGENCE", "true").lower()
@@ -2193,7 +2225,7 @@ def main() -> None:
         sys.exit(1)
 
     # Initialize clients
-    llm = LLMClient(config.llm_url)
+    llm = build_llm_client(config)
     gmail = GmailClient(config.gmail_token_path)
 
     worker = TriageWorker(config, rules, llm, gmail, config_version=config_version)

@@ -21,6 +21,8 @@ from cortex_utils.logging import get_logger
 from cortex_utils.triage_config.models import BUILTIN_BODY_EXTRACTION_PROMPTS_DATA
 from psycopg2.extras import RealDictCursor
 
+from triage.services.llm_credential import InvalidAPIKey, normalized_api_key
+
 logger = get_logger(__name__)
 
 # DuckDB API URL for fetching email bodies (required for body extraction)
@@ -30,9 +32,28 @@ DUCKDB_API_URL = os.environ.get("DUCKDB_API_URL")
 # Support both LLM_URL (new) and OLLAMA_URL (legacy) for backward compatibility
 LLM_URL = os.environ.get("LLM_URL") or os.environ.get("OLLAMA_URL")
 
-# Defaults to one of the two models valid keeps resident; a third model makes
-# ollama evict one of them and reload it.
+# Sent as "Authorization: Bearer <key>". None for an endpoint that needs none
+# (ollama direct); required behind the LiteLLM proxy, which 401s without it.
+LLM_API_KEY = os.environ.get("LLM_API_KEY")
+
+# Defaults to one of the two models the configured endpoint keeps resident; a
+# third model makes the backend evict one of them and reload it.
 LLM_MODEL = os.environ.get("LLM_MODEL") or os.environ.get("OLLAMA_MODEL", "qwen2.5:7b")
+
+
+def _auth_headers() -> dict[str, str]:
+    """Bearer header when a usable key is configured, otherwise nothing.
+
+    This leg is optional -- it falls back to regex -- so an unusable key warns
+    and proceeds unauthenticated.
+    """
+    try:
+        key = normalized_api_key(LLM_API_KEY)
+    except InvalidAPIKey as exc:
+        logger.warning(f"{exc}; sending no Authorization header to {LLM_URL}")
+        return {}
+    return {"Authorization": f"Bearer {key}"} if key else {}
+
 
 # Merchant name validation bounds
 MIN_MERCHANT_LENGTH = 2  # Minimum chars for valid merchant name
@@ -214,10 +235,21 @@ def _extract_apple_merchant(body_text: str) -> str | None:
                         "max_tokens": 50,
                         "temperature": 0.1,
                     },
+                    headers=_auth_headers(),
                     timeout=15,
                 )
 
-                if response.status_code == 200:
+                if response.status_code != 200:
+                    # Logged, not swallowed: a status is not an httpx
+                    # exception and the except clause below catches no status,
+                    # so without this an auth failure degrades every receipt
+                    # to the regex path with no trace.
+                    logger.warning(
+                        f"LLM extraction for Apple receipt got HTTP "
+                        f"{response.status_code} from {LLM_URL}; "
+                        f"falling back to regex"
+                    )
+                else:
                     result: dict[str, Any] = response.json()
                     # Parse OpenAI-compatible response format
                     choices = result.get("choices", [])

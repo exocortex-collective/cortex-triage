@@ -1,7 +1,13 @@
 """Tests for Email Similarity Engine."""
 
 from decimal import Decimal
+from typing import Any
 
+import httpx
+import pytest
+import structlog
+
+from triage.services import similarity
 from triage.services.similarity import (
     _extract_apple_merchant,
     extract_merchant_from_subject,
@@ -9,6 +15,23 @@ from triage.services.similarity import (
     match_body,
     match_subject,
 )
+
+
+@pytest.fixture(autouse=True)
+def _no_ambient_llm_endpoint(monkeypatch: pytest.MonkeyPatch) -> None:
+    """similarity reads LLM_URL at import, so a developer or CI runner with it
+    set made every Apple-receipt test post to that endpoint -- measured at 106s
+    against 0.79s, and it would have sent a real LLM_API_KEY there. Tests that
+    want the LLM leg set LLM_URL themselves, after this.
+    """
+    monkeypatch.setattr(similarity, "LLM_URL", None)
+    monkeypatch.setattr(similarity, "LLM_API_KEY", None)
+    # A fresh logger per test. configure_logging() sets
+    # cache_logger_on_first_use, so once a worker.main() test has run, this
+    # module's logger binds to whichever LogCapture was active first and every
+    # later capture_logs() block sees nothing. Alphabetical collection hid it:
+    # 10 of 10 shuffled orderings failed.
+    monkeypatch.setattr(similarity, "logger", structlog.get_logger())
 
 
 class TestMatchSubject:
@@ -488,3 +511,106 @@ class TestMatchBody:
             body_text=body,
         )
         assert result is None
+
+
+class TestAppleMerchantLLMAuth:
+    """The LLM leg's credential and its failure reporting."""
+
+    # Reaches the LLM leg (a "| product |" line) AND has a regex fallback, so a
+    # failed LLM call is visible as "fell back", not as "returned nothing".
+    BODY = "| iCloudiCloud+ with 200 GB (Monthly) | $2.99"
+
+    @staticmethod
+    def _capture(
+        monkeypatch: pytest.MonkeyPatch, status: int, key: str | None
+    ) -> list[dict[str, Any]]:
+        """Drive the real function with a stubbed network boundary."""
+        sent: list[dict[str, Any]] = []
+
+        def fake_post(url: str, **kwargs: Any) -> httpx.Response:
+            sent.append(kwargs)
+            return httpx.Response(status, json={}, request=httpx.Request("POST", url))
+
+        monkeypatch.setattr(similarity.httpx, "post", fake_post)
+        monkeypatch.setattr(similarity, "LLM_URL", "http://llm.invalid:4000")
+        monkeypatch.setattr(similarity, "LLM_API_KEY", key)
+        return sent
+
+    def test_401_is_logged_with_its_status(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A 401 names the status in a warning instead of failing silently."""
+        self._capture(monkeypatch, 401, "sk-test")
+
+        with structlog.testing.capture_logs() as logs:
+            result = _extract_apple_merchant(self.BODY)
+
+        assert result == "iCloud+ 200GB"
+        warnings = [entry["event"] for entry in logs if entry["log_level"] == "warning"]
+        assert len(warnings) == 1, warnings
+        assert "401" in warnings[0]
+
+    def test_a_configured_key_is_sent_as_bearer(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The key reaches the request."""
+        sent = self._capture(monkeypatch, 200, "sk-test")
+
+        _extract_apple_merchant(self.BODY)
+
+        assert len(sent) == 1
+        assert sent[0]["headers"] == {"Authorization": "Bearer sk-test"}
+
+    def test_no_key_sends_no_authorization_header(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Ollama direct needs none; an empty header must not be invented."""
+        sent = self._capture(monkeypatch, 200, None)
+
+        _extract_apple_merchant(self.BODY)
+
+        assert sent[0]["headers"] == {}
+
+    @pytest.mark.parametrize(
+        "secret",
+        [
+            "sk-secret\nonly-newline",
+            "sk-secret\ronly-cr",
+            "sk-secret\tonly-tab",
+            "sk-secret only-space",
+            "sk-secret\x00only-nul",
+        ],
+        ids=["newline", "cr", "tab", "space", "nul"],
+    )
+    def test_an_unsendable_key_is_refused_and_never_logged(
+        self, monkeypatch: pytest.MonkeyPatch, secret: str
+    ) -> None:
+        """One character class per case: a single key carrying several cannot
+        say which one the guard is actually pinning.
+        """
+        sent = self._capture(monkeypatch, 200, secret)
+
+        with structlog.testing.capture_logs() as logs:
+            _extract_apple_merchant(self.BODY)
+
+        assert sent[0]["headers"] == {}
+        assert all("sk-secret" not in str(entry) for entry in logs), logs
+        assert any(entry["log_level"] == "warning" for entry in logs)
+
+    def test_a_key_with_surrounding_whitespace_is_sent_stripped(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        sent = self._capture(monkeypatch, 200, "  sk-padded\n")
+
+        _extract_apple_merchant(self.BODY)
+
+        assert sent[0]["headers"] == {"Authorization": "Bearer sk-padded"}
+
+    def test_a_blank_key_sends_no_authorization_header(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        sent = self._capture(monkeypatch, 200, "   ")
+
+        _extract_apple_merchant(self.BODY)
+
+        assert sent[0]["headers"] == {}
