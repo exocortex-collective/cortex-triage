@@ -16,6 +16,7 @@ from typing import Any
 import pytest
 
 from triage.services import worker
+from triage.services.llm_credential import InvalidAPIKey
 
 
 def _config(**overrides: Any) -> worker.Config:
@@ -47,6 +48,26 @@ class TestBuildLlmClient:
         worker.build_llm_client(_config(llm_api_key="sk-wired"))
 
         assert seen == {"base_url": "http://llm.invalid:4000", "api_key": "sk-wired"}
+
+    def test_an_unsendable_key_in_config_never_reaches_the_client(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """main() is not the only way a Config gets built, so the sink parses
+        too. Without this the client receives the key and httpx quotes it back
+        into whatever logs the exception.
+        """
+        seen: dict[str, Any] = {}
+
+        class FakeLLMClient:
+            def __init__(self, base_url: str, api_key: str | None = None) -> None:
+                seen["api_key"] = api_key
+
+        monkeypatch.setattr(worker, "LLMClient", FakeLLMClient)
+
+        with pytest.raises(InvalidAPIKey):
+            worker.build_llm_client(_config(llm_api_key="SECRET\x00ab"))
+
+        assert seen == {}
 
     def test_absent_key_stays_absent(self, monkeypatch: pytest.MonkeyPatch) -> None:
         """No key must mean no header, not an empty one: ollama needs none."""
