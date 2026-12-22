@@ -51,6 +51,17 @@ def _auth_headers() -> dict[str, str]:
         logger.warning(
             f"LLM_API_KEY is blank; sending no Authorization header to {LLM_URL}"
         )
+        return {}
+    if any(character.isspace() for character in key):
+        # Refused rather than sent, and the value is never logged: httpx
+        # raises LocalProtocolError on a header containing a newline and
+        # quotes the offending value in the message, so the except branch
+        # below would log the key itself.
+        logger.warning(
+            f"LLM_API_KEY contains whitespace; sending no Authorization "
+            f"header to {LLM_URL}"
+        )
+        return {}
     return {"Authorization": f"Bearer {key}"} if key else {}
 
 
@@ -239,11 +250,10 @@ def _extract_apple_merchant(body_text: str) -> str | None:
                 )
 
                 if response.status_code != 200:
-                    # Logged, not swallowed: a non-2xx is not an httpx
-                    # exception, so without this an auth failure silently
-                    # degrades every receipt to the regex path below with no
-                    # trace. The STATUS is the operator's whole diagnosis --
-                    # 401 is a bad or missing key, 404 a wrong route.
+                    # Logged, not swallowed: a status is not an httpx
+                    # exception and the except clause below catches no status,
+                    # so without this an auth failure degrades every receipt
+                    # to the regex path with no trace.
                     logger.warning(
                         f"LLM extraction for Apple receipt got HTTP "
                         f"{response.status_code} from {LLM_URL}; "

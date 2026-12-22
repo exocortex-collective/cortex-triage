@@ -10,7 +10,7 @@ import threading
 import time
 from collections.abc import Iterator
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, timedelta
 from typing import Any
 
@@ -128,7 +128,7 @@ class Config:
     postgres_port: int
     postgres_db: str
     postgres_user: str
-    postgres_password: str
+    postgres_password: str = field(repr=False)
     duckdb_api_url: str
     llm_url: str
     gmail_token_path: str
@@ -136,11 +136,13 @@ class Config:
     # that needs none (ollama direct); required behind the LiteLLM proxy.
     #
     # NOT a data boundary. The deployed key reaches every model the proxy
-    # serves, cloud ones included (Devon's call, 2026-12-22). What keeps
-    # household mail on a local model is the triage CONFIG naming only local
-    # models -- so an intent edited to name a cloud model would send mail
-    # there, with nothing here to stop it. See triage-1780.
-    llm_api_key: str | None = None
+    # serves, cloud ones included (Devon's call, 2026-12-22). Two things pick
+    # the model, and this note is wrong if you remember only the first: the
+    # triage CONFIG, which names only local models, and similarity.py's
+    # LLM_MODEL env var, which bypasses the config entirely. An intent -- or
+    # that env var -- naming a cloud model would send mail there, with nothing
+    # here to stop it. See triage-1780.
+    llm_api_key: str | None = field(default=None, repr=False)
     batch_size: int = 100
     poll_interval: int = 5  # seconds between queue polls when empty
     signal_poll_interval: int = (
@@ -171,6 +173,16 @@ BATCH_SECONDS = 60
 
 # How long the convergence scan skips an email after a transient LLM failure.
 CONVERGENCE_RETRY_AFTER = timedelta(hours=1)
+
+
+def env_llm_api_key() -> str | None:
+    """LLM_API_KEY from the environment, or None when it is unset."""
+    return os.environ.get("LLM_API_KEY")
+
+
+def build_llm_client(config: Config) -> LLMClient:
+    """The one place the configured key reaches the LLM client."""
+    return LLMClient(config.llm_url, api_key=config.llm_api_key)
 
 
 class GmailClient:
@@ -2138,7 +2150,7 @@ def main() -> None:
     # All config from environment
     # Support both LLM_URL (new) and OLLAMA_URL (legacy)
     llm_url = os.environ.get("LLM_URL") or os.environ.get("OLLAMA_URL")
-    llm_api_key = os.environ.get("LLM_API_KEY")
+    llm_api_key = env_llm_api_key()
 
     required_vars = [
         "POSTGRES_HOST",
@@ -2204,7 +2216,7 @@ def main() -> None:
         sys.exit(1)
 
     # Initialize clients
-    llm = LLMClient(config.llm_url, api_key=config.llm_api_key)
+    llm = build_llm_client(config)
     gmail = GmailClient(config.gmail_token_path)
 
     worker = TriageWorker(config, rules, llm, gmail, config_version=config_version)

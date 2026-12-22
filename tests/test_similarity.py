@@ -17,6 +17,17 @@ from triage.services.similarity import (
 )
 
 
+@pytest.fixture(autouse=True)
+def _no_ambient_llm_endpoint(monkeypatch: pytest.MonkeyPatch) -> None:
+    """similarity reads LLM_URL at import, so a developer or CI runner with it
+    set made every Apple-receipt test post to that endpoint -- measured at 106s
+    against 0.79s, and it would have sent a real LLM_API_KEY there. Tests that
+    want the LLM leg set LLM_URL themselves, after this.
+    """
+    monkeypatch.setattr(similarity, "LLM_URL", None)
+    monkeypatch.setattr(similarity, "LLM_API_KEY", None)
+
+
 class TestMatchSubject:
     """Tests for subject pattern matching."""
 
@@ -497,13 +508,7 @@ class TestMatchBody:
 
 
 class TestAppleMerchantLLMAuth:
-    """The LLM leg's credential and its failure reporting.
-
-    Behind the LiteLLM proxy a missing or mis-scoped key answers 401. A 401 is
-    not an httpx exception and the function's except clause does not catch
-    status codes, so without the explicit check this leg degrades to the regex
-    path with nothing in the log -- the whole point of these tests.
-    """
+    """The LLM leg's credential and its failure reporting."""
 
     # Reaches the LLM leg (a "| product |" line) AND has a regex fallback, so a
     # failed LLM call is visible as "fell back", not as "returned nothing".
@@ -534,7 +539,6 @@ class TestAppleMerchantLLMAuth:
         with structlog.testing.capture_logs() as logs:
             result = _extract_apple_merchant(self.BODY)
 
-        # The regex path still answers: the fallback is correct, the silence was not.
         assert result == "iCloud+ 200GB"
         warnings = [entry["event"] for entry in logs if entry["log_level"] == "warning"]
         assert len(warnings) == 1, warnings
@@ -543,7 +547,7 @@ class TestAppleMerchantLLMAuth:
     def test_a_configured_key_is_sent_as_bearer(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """The key reaches the request, which is the whole migration."""
+        """The key reaches the request."""
         sent = self._capture(monkeypatch, 200, "sk-test")
 
         _extract_apple_merchant(self.BODY)
@@ -560,6 +564,26 @@ class TestAppleMerchantLLMAuth:
         _extract_apple_merchant(self.BODY)
 
         assert sent[0]["headers"] == {}
+
+    def test_a_key_with_an_embedded_newline_is_refused_and_never_logged(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """httpx quotes the whole header value in LocalProtocolError, and the
+        except branch logs str(e) -- so sending it would print the key.
+        """
+        secret = "sk-secret\nX-Evil: 1"
+        sent = self._capture(monkeypatch, 200, secret)
+
+        with structlog.testing.capture_logs() as logs:
+            _extract_apple_merchant(self.BODY)
+
+        assert sent[0]["headers"] == {}
+        assert all("sk-secret" not in str(entry) for entry in logs), logs
+        assert any(
+            "whitespace" in entry["event"]
+            for entry in logs
+            if entry["log_level"] == "warning"
+        )
 
     def test_a_blank_key_warns_rather_than_sending_an_empty_bearer(
         self, monkeypatch: pytest.MonkeyPatch
