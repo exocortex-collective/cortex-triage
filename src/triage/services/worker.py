@@ -68,6 +68,7 @@ from triage.services.lifecycle import (
     check_maintenance_needed,
     run_lifecycle_maintenance,
 )
+from triage.services.llm_credential import InvalidAPIKey, normalized_api_key
 from triage.services.patterns import (
     PATTERN_ACTIVATION_COUNT,
     add_email_to_pattern,
@@ -132,16 +133,17 @@ class Config:
     duckdb_api_url: str
     llm_url: str
     gmail_token_path: str
-    # Sent as "Authorization: Bearer <key>" by LLMClient. None for an endpoint
-    # that needs none (ollama direct); required behind the LiteLLM proxy.
+    # Sent as "Authorization: Bearer <key>" by LLMClient on this path;
+    # similarity.py reads LLM_API_KEY itself. None for an endpoint that needs
+    # none (ollama direct); required behind the LiteLLM proxy.
     #
     # NOT a data boundary. The deployed key reaches every model the proxy
-    # serves, cloud ones included (Devon's call, 2026-12-22). Two things pick
-    # the model, and this note is wrong if you remember only the first: the
-    # triage CONFIG, which names only local models, and similarity.py's
-    # LLM_MODEL env var, which bypasses the config entirely. An intent -- or
-    # that env var -- naming a cloud model would send mail there, with nothing
-    # here to stop it. See triage-1780.
+    # serves, cloud ones included (Devon's call, 2026-12-22). Three things pick
+    # a model: the triage CONFIG, which names only local models, and
+    # similarity.py's LLM_MODEL and OLLAMA_MODEL env vars, which bypass the
+    # config. A cloud model named in the config would receive mail; named in
+    # those env vars it would receive an Apple-receipt product line. See
+    # triage-1780 and triage-99d0.
     llm_api_key: str | None = field(default=None, repr=False)
     batch_size: int = 100
     poll_interval: int = 5  # seconds between queue polls when empty
@@ -175,13 +177,8 @@ BATCH_SECONDS = 60
 CONVERGENCE_RETRY_AFTER = timedelta(hours=1)
 
 
-def env_llm_api_key() -> str | None:
-    """LLM_API_KEY from the environment, or None when it is unset."""
-    return os.environ.get("LLM_API_KEY")
-
-
 def build_llm_client(config: Config) -> LLMClient:
-    """The one place the configured key reaches the LLM client."""
+    """Where Config's key reaches LLMClient. similarity.py reads the env itself."""
     return LLMClient(config.llm_url, api_key=config.llm_api_key)
 
 
@@ -2150,7 +2147,14 @@ def main() -> None:
     # All config from environment
     # Support both LLM_URL (new) and OLLAMA_URL (legacy)
     llm_url = os.environ.get("LLM_URL") or os.environ.get("OLLAMA_URL")
-    llm_api_key = env_llm_api_key()
+    # Fatal rather than a warning, unlike similarity.py's optional leg: an
+    # unauthenticated worker 401s every job into retry and then dead-letter,
+    # which is the failure this move off a keyless endpoint exists to prevent.
+    try:
+        llm_api_key = normalized_api_key(os.environ.get("LLM_API_KEY"))
+    except InvalidAPIKey as exc:
+        logger.error(f"{exc}")
+        sys.exit(1)
 
     required_vars = [
         "POSTGRES_HOST",

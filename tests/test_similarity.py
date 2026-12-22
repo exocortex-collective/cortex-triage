@@ -565,13 +565,23 @@ class TestAppleMerchantLLMAuth:
 
         assert sent[0]["headers"] == {}
 
-    def test_a_key_with_an_embedded_newline_is_refused_and_never_logged(
-        self, monkeypatch: pytest.MonkeyPatch
+    @pytest.mark.parametrize(
+        "secret",
+        [
+            "sk-secret\nonly-newline",
+            "sk-secret\ronly-cr",
+            "sk-secret\tonly-tab",
+            "sk-secret only-space",
+            "sk-secret\x00only-nul",
+        ],
+        ids=["newline", "cr", "tab", "space", "nul"],
+    )
+    def test_an_unsendable_key_is_refused_and_never_logged(
+        self, monkeypatch: pytest.MonkeyPatch, secret: str
     ) -> None:
-        """httpx quotes the whole header value in LocalProtocolError, and the
-        except branch logs str(e) -- so sending it would print the key.
+        """One character class per case: a single key carrying several cannot
+        say which one the guard is actually pinning.
         """
-        secret = "sk-secret\nX-Evil: 1"
         sent = self._capture(monkeypatch, 200, secret)
 
         with structlog.testing.capture_logs() as logs:
@@ -579,11 +589,16 @@ class TestAppleMerchantLLMAuth:
 
         assert sent[0]["headers"] == {}
         assert all("sk-secret" not in str(entry) for entry in logs), logs
-        assert any(
-            "whitespace" in entry["event"]
-            for entry in logs
-            if entry["log_level"] == "warning"
-        )
+        assert any(entry["log_level"] == "warning" for entry in logs)
+
+    def test_a_key_with_surrounding_whitespace_is_sent_stripped(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        sent = self._capture(monkeypatch, 200, "  sk-padded\n")
+
+        _extract_apple_merchant(self.BODY)
+
+        assert sent[0]["headers"] == {"Authorization": "Bearer sk-padded"}
 
     def test_a_blank_key_warns_rather_than_sending_an_empty_bearer(
         self, monkeypatch: pytest.MonkeyPatch

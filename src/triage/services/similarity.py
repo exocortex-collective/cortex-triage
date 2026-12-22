@@ -21,6 +21,8 @@ from cortex_utils.logging import get_logger
 from cortex_utils.triage_config.models import BUILTIN_BODY_EXTRACTION_PROMPTS_DATA
 from psycopg2.extras import RealDictCursor
 
+from triage.services.llm_credential import InvalidAPIKey, normalized_api_key
+
 logger = get_logger(__name__)
 
 # DuckDB API URL for fetching email bodies (required for body extraction)
@@ -40,27 +42,16 @@ LLM_MODEL = os.environ.get("LLM_MODEL") or os.environ.get("OLLAMA_MODEL", "qwen2
 
 
 def _auth_headers() -> dict[str, str]:
-    """Bearer header when a key is configured, otherwise nothing.
+    """Bearer header when a usable key is configured, otherwise nothing.
 
-    A blank value is treated as absent and logged with the endpoint, because a
-    401 does not say whether a credential was sent. Mirrors
-    cortex_utils.llm.client.LLMClient.
+    This leg is optional -- it falls back to regex -- so an unusable key warns
+    and proceeds unauthenticated. The worker path exits instead; see main().
     """
-    key = (LLM_API_KEY or "").strip()
-    if LLM_API_KEY is not None and not key:
-        logger.warning(
-            f"LLM_API_KEY is blank; sending no Authorization header to {LLM_URL}"
-        )
-        return {}
-    if any(character.isspace() for character in key):
-        # Refused rather than sent, and the value is never logged: httpx
-        # raises LocalProtocolError on a header containing a newline and
-        # quotes the offending value in the message, so the except branch
-        # below would log the key itself.
-        logger.warning(
-            f"LLM_API_KEY contains whitespace; sending no Authorization "
-            f"header to {LLM_URL}"
-        )
+    try:
+        key = normalized_api_key(LLM_API_KEY)
+    except InvalidAPIKey as exc:
+        # exc carries no key material, by construction.
+        logger.warning(f"{exc}; sending no Authorization header to {LLM_URL}")
         return {}
     return {"Authorization": f"Bearer {key}"} if key else {}
 
