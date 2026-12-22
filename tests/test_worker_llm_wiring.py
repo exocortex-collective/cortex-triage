@@ -1,9 +1,10 @@
 """The key's path from the environment to the LLM client.
 
-Four mutants survived the suite before these tests existed: dropping
-`api_key=` from the client call, forcing `llm_api_key = None` in `main()`,
-dropping `llm_api_key=` from the `Config(...)` call, and removing the field.
-Each of those is a deploy that authenticates to nothing while looking healthy.
+Mutants that survived the suite before these tests existed: dropping
+`api_key=` from the client call, forcing the env read to None in `main()`,
+dropping `llm_api_key=` from the `Config(...)` call, and replacing
+`build_llm_client(config)` with a bare `LLMClient(config.llm_url)`. Each is a
+deploy that authenticates to nothing while looking healthy.
 """
 
 from __future__ import annotations
@@ -158,7 +159,9 @@ class TestMainThreadsTheKey:
         assert seen["api_key"] is None
 
     def test_an_unsendable_key_exits_instead_of_running_unauthenticated(
-        self, monkeypatch: pytest.MonkeyPatch
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
     ) -> None:
         """The worker's LLM leg is required, so a bad key is fatal here even
         though similarity.py only warns.
@@ -170,3 +173,30 @@ class TestMainThreadsTheKey:
 
         assert exit_info.value.code == 1
         assert "config" not in seen
+        # Read from real stderr, NOT structlog.testing.capture_logs: main()
+        # calls configure_logging(), which replaces the processor chain, so
+        # capture_logs collects nothing here. The first version of this test
+        # asserted `all("sk-main" not in e for e in logs)`, which is True over
+        # an empty list -- the leak assertion could not have failed.
+        written = capsys.readouterr().err
+        assert "cannot be sent in a header" in written
+        # The exit is the point, but so is what it says: the whole reason an
+        # unsendable key is refused is that logging it leaks the credential.
+        assert "sk-main" not in written
+        assert "X-Evil" not in written
+
+    @pytest.mark.parametrize("blank", ["", "   "], ids=["empty", "spaces"])
+    def test_a_blank_key_starts_unauthenticated_rather_than_crash_looping(
+        self, monkeypatch: pytest.MonkeyPatch, blank: str
+    ) -> None:
+        """A compose ${VAR} whose variable is absent delivers "", and a keyless
+        endpoint must keep working. Blank holds no key material to leak.
+        """
+        seen = self._run_main(monkeypatch, blank)
+
+        with pytest.raises(SystemExit) as exit_info:
+            worker.main()
+
+        assert exit_info.value.code == 0
+        assert seen["config"].llm_api_key is None
+        assert seen["api_key"] is None

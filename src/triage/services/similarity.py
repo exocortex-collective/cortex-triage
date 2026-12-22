@@ -45,12 +45,11 @@ def _auth_headers() -> dict[str, str]:
     """Bearer header when a usable key is configured, otherwise nothing.
 
     This leg is optional -- it falls back to regex -- so an unusable key warns
-    and proceeds unauthenticated. The worker path exits instead; see main().
+    and proceeds unauthenticated.
     """
     try:
         key = normalized_api_key(LLM_API_KEY)
     except InvalidAPIKey as exc:
-        # exc carries no key material, by construction.
         logger.warning(f"{exc}; sending no Authorization header to {LLM_URL}")
         return {}
     return {"Authorization": f"Bearer {key}"} if key else {}

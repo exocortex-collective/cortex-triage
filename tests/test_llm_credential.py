@@ -1,12 +1,13 @@
 """The shared parse of LLM_API_KEY.
 
-Each unusable shape here is one httpx would reject with the whole header value
+Each rejected shape here is one httpx refuses with the whole header value
 quoted in the exception message, which is how a key reaches a log.
 """
 
 from __future__ import annotations
 
 import pytest
+import structlog
 
 from triage.services.llm_credential import InvalidAPIKey, normalized_api_key
 
@@ -27,9 +28,14 @@ class TestNormalizedApiKey:
         ["", "   ", "\n", "\t"],
         ids=["empty", "spaces", "newline-only", "tab-only"],
     )
-    def test_blank_is_rejected(self, raw: str) -> None:
-        with pytest.raises(InvalidAPIKey, match="blank"):
-            normalized_api_key(raw)
+    def test_blank_counts_as_unset(self, raw: str) -> None:
+        """Not fatal: blank carries no key material, and a compose ${VAR} with
+        no variable delivers "". Crash-looping over that would be worse.
+        """
+        with structlog.testing.capture_logs() as logs:
+            assert normalized_api_key(raw) is None
+
+        assert any(entry["log_level"] == "warning" for entry in logs)
 
     @pytest.mark.parametrize(
         "raw",
@@ -57,17 +63,12 @@ class TestNormalizedApiKey:
         ],
     )
     def test_unsendable_characters_are_rejected(self, raw: str) -> None:
-        """Each of these either breaks h11 or encodes unpredictably.
-
-        NUL is the one that matters most: it survives .strip() and is not
-        whitespace, so the first version of this check let it through.
-        """
         with pytest.raises(InvalidAPIKey) as exc:
             normalized_api_key(raw)
         assert "sk-a" not in str(exc.value)
 
     def test_the_error_never_carries_the_key(self) -> None:
-        """The exception is logged; the key must not be in it."""
+        """The exception is what gets logged; the key must not be in it."""
         with pytest.raises(InvalidAPIKey) as exc:
             normalized_api_key("sk-SUPERSECRET\nX-Evil: 1")
         assert "SUPERSECRET" not in str(exc.value)

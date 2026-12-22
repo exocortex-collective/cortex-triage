@@ -142,8 +142,8 @@ class Config:
     # a model: the triage CONFIG, which names only local models, and
     # similarity.py's LLM_MODEL and OLLAMA_MODEL env vars, which bypass the
     # config. A cloud model named in the config would receive mail; named in
-    # those env vars it would receive an Apple-receipt product line. See
-    # triage-1780 and triage-99d0.
+    # those env vars it would receive the first |-delimited line of an Apple
+    # receipt body, which is not length-bounded. See triage-1780, triage-99d0.
     llm_api_key: str | None = field(default=None, repr=False)
     batch_size: int = 100
     poll_interval: int = 5  # seconds between queue polls when empty
@@ -178,8 +178,14 @@ CONVERGENCE_RETRY_AFTER = timedelta(hours=1)
 
 
 def build_llm_client(config: Config) -> LLMClient:
-    """Where Config's key reaches LLMClient. similarity.py reads the env itself."""
-    return LLMClient(config.llm_url, api_key=config.llm_api_key)
+    """Where Config's key reaches LLMClient. similarity.py reads the env itself.
+
+    Parses here as well as in main() because THIS is the sink: a Config built
+    anywhere else would otherwise carry an unsendable key straight to httpx,
+    which is the leak the parse exists to stop. normalized_api_key is
+    idempotent, so validating twice costs nothing.
+    """
+    return LLMClient(config.llm_url, api_key=normalized_api_key(config.llm_api_key))
 
 
 class GmailClient:
@@ -2147,9 +2153,10 @@ def main() -> None:
     # All config from environment
     # Support both LLM_URL (new) and OLLAMA_URL (legacy)
     llm_url = os.environ.get("LLM_URL") or os.environ.get("OLLAMA_URL")
-    # Fatal rather than a warning, unlike similarity.py's optional leg: an
-    # unauthenticated worker 401s every job into retry and then dead-letter,
-    # which is the failure this move off a keyless endpoint exists to prevent.
+    # Fatal rather than a warning, unlike similarity.py's optional leg: this
+    # worker cannot classify anything without the LLM, so starting it with a
+    # credential that cannot be sent only produces failing jobs. A blank value
+    # is NOT fatal -- see normalized_api_key.
     try:
         llm_api_key = normalized_api_key(os.environ.get("LLM_API_KEY"))
     except InvalidAPIKey as exc:
