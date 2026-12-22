@@ -134,6 +134,12 @@ class Config:
     gmail_token_path: str
     # Sent as "Authorization: Bearer <key>" by LLMClient. None for an endpoint
     # that needs none (ollama direct); required behind the LiteLLM proxy.
+    #
+    # NOT a data boundary. The deployed key reaches every model the proxy
+    # serves, cloud ones included (Devon's call, 2026-12-22). What keeps
+    # household mail on a local model is the triage CONFIG naming only local
+    # models -- so an intent edited to name a cloud model would send mail
+    # there, with nothing here to stop it. See triage-1780.
     llm_api_key: str | None = None
     batch_size: int = 100
     poll_interval: int = 5  # seconds between queue polls when empty
