@@ -1,7 +1,13 @@
 """Tests for Email Similarity Engine."""
 
 from decimal import Decimal
+from typing import Any
 
+import httpx
+import pytest
+import structlog
+
+from triage.services import similarity
 from triage.services.similarity import (
     _extract_apple_merchant,
     extract_merchant_from_subject,
@@ -488,3 +494,85 @@ class TestMatchBody:
             body_text=body,
         )
         assert result is None
+
+
+class TestAppleMerchantLLMAuth:
+    """The LLM leg's credential and its failure reporting.
+
+    Behind the LiteLLM proxy a missing or mis-scoped key answers 401. A 401 is
+    not an httpx exception and the function's except clause does not catch
+    status codes, so without the explicit check this leg degrades to the regex
+    path with nothing in the log -- the whole point of these tests.
+    """
+
+    # Reaches the LLM leg (a "| product |" line) AND has a regex fallback, so a
+    # failed LLM call is visible as "fell back", not as "returned nothing".
+    BODY = "| iCloudiCloud+ with 200 GB (Monthly) | $2.99"
+
+    @staticmethod
+    def _capture(
+        monkeypatch: pytest.MonkeyPatch, status: int, key: str | None
+    ) -> list[dict[str, Any]]:
+        """Drive the real function with a stubbed network boundary."""
+        sent: list[dict[str, Any]] = []
+
+        def fake_post(url: str, **kwargs: Any) -> httpx.Response:
+            sent.append(kwargs)
+            return httpx.Response(status, json={}, request=httpx.Request("POST", url))
+
+        monkeypatch.setattr(similarity.httpx, "post", fake_post)
+        monkeypatch.setattr(similarity, "LLM_URL", "http://llm.invalid:4000")
+        monkeypatch.setattr(similarity, "LLM_API_KEY", key)
+        return sent
+
+    def test_401_is_logged_with_its_status(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A 401 names the status in a warning instead of failing silently."""
+        self._capture(monkeypatch, 401, "sk-test")
+
+        with structlog.testing.capture_logs() as logs:
+            result = _extract_apple_merchant(self.BODY)
+
+        # The regex path still answers: the fallback is correct, the silence was not.
+        assert result == "iCloud+ 200GB"
+        warnings = [entry["event"] for entry in logs if entry["log_level"] == "warning"]
+        assert len(warnings) == 1, warnings
+        assert "401" in warnings[0]
+
+    def test_a_configured_key_is_sent_as_bearer(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The key reaches the request, which is the whole migration."""
+        sent = self._capture(monkeypatch, 200, "sk-test")
+
+        _extract_apple_merchant(self.BODY)
+
+        assert len(sent) == 1
+        assert sent[0]["headers"] == {"Authorization": "Bearer sk-test"}
+
+    def test_no_key_sends_no_authorization_header(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Ollama direct needs none; an empty header must not be invented."""
+        sent = self._capture(monkeypatch, 200, None)
+
+        _extract_apple_merchant(self.BODY)
+
+        assert sent[0]["headers"] == {}
+
+    def test_a_blank_key_warns_rather_than_sending_an_empty_bearer(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A 401 cannot say whether a credential was sent, so say it here."""
+        sent = self._capture(monkeypatch, 200, "   ")
+
+        with structlog.testing.capture_logs() as logs:
+            _extract_apple_merchant(self.BODY)
+
+        assert sent[0]["headers"] == {}
+        assert any(
+            "blank" in entry["event"]
+            for entry in logs
+            if entry["log_level"] == "warning"
+        )

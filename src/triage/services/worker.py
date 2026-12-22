@@ -132,6 +132,9 @@ class Config:
     duckdb_api_url: str
     llm_url: str
     gmail_token_path: str
+    # Sent as "Authorization: Bearer <key>" by LLMClient. None for an endpoint
+    # that needs none (ollama direct); required behind the LiteLLM proxy.
+    llm_api_key: str | None = None
     batch_size: int = 100
     poll_interval: int = 5  # seconds between queue polls when empty
     signal_poll_interval: int = (
@@ -2129,6 +2132,7 @@ def main() -> None:
     # All config from environment
     # Support both LLM_URL (new) and OLLAMA_URL (legacy)
     llm_url = os.environ.get("LLM_URL") or os.environ.get("OLLAMA_URL")
+    llm_api_key = os.environ.get("LLM_API_KEY")
 
     required_vars = [
         "POSTGRES_HOST",
@@ -2165,6 +2169,7 @@ def main() -> None:
         postgres_password=os.environ["POSTGRES_PASSWORD"],
         duckdb_api_url=os.environ["DUCKDB_API_URL"],
         llm_url=llm_url,
+        llm_api_key=llm_api_key,
         gmail_token_path=os.environ["GMAIL_TOKEN_PATH"],
         batch_size=args.batch_size,
         enable_convergence=os.environ.get("ENABLE_CONVERGENCE", "true").lower()
@@ -2193,7 +2198,7 @@ def main() -> None:
         sys.exit(1)
 
     # Initialize clients
-    llm = LLMClient(config.llm_url)
+    llm = LLMClient(config.llm_url, api_key=config.llm_api_key)
     gmail = GmailClient(config.gmail_token_path)
 
     worker = TriageWorker(config, rules, llm, gmail, config_version=config_version)
