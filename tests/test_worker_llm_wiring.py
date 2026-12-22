@@ -52,10 +52,6 @@ class TestBuildLlmClient:
     def test_an_unsendable_key_in_config_never_reaches_the_client(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """main() is not the only way a Config gets built, so the sink parses
-        too. Without this the client receives the key and httpx quotes it back
-        into whatever logs the exception.
-        """
         seen: dict[str, Any] = {}
 
         class FakeLLMClient:
@@ -194,25 +190,21 @@ class TestMainThreadsTheKey:
 
         assert exit_info.value.code == 1
         assert "config" not in seen
-        # Read from real stderr, NOT structlog.testing.capture_logs: main()
-        # calls configure_logging(), which replaces the processor chain, so
-        # capture_logs collects nothing here. The first version of this test
-        # asserted `all("sk-main" not in e for e in logs)`, which is True over
-        # an empty list -- the leak assertion could not have failed.
+        # Real stderr, not structlog.testing.capture_logs: main() calls
+        # configure_logging(), which replaces the processor chain, so
+        # capture_logs collects nothing here.
         written = capsys.readouterr().err
         assert "cannot be sent in a header" in written
-        # The exit is the point, but so is what it says: the whole reason an
-        # unsendable key is refused is that logging it leaks the credential.
         assert "sk-main" not in written
         assert "X-Evil" not in written
 
     @pytest.mark.parametrize("blank", ["", "   "], ids=["empty", "spaces"])
-    def test_a_blank_key_starts_unauthenticated_rather_than_crash_looping(
-        self, monkeypatch: pytest.MonkeyPatch, blank: str
+    def test_a_blank_key_starts_unauthenticated_and_says_so_once(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+        blank: str,
     ) -> None:
-        """A compose ${VAR} whose variable is absent delivers "", and a keyless
-        endpoint must keep working. Blank holds no key material to leak.
-        """
         seen = self._run_main(monkeypatch, blank)
 
         with pytest.raises(SystemExit) as exit_info:
@@ -221,3 +213,5 @@ class TestMainThreadsTheKey:
         assert exit_info.value.code == 0
         assert seen["config"].llm_api_key is None
         assert seen["api_key"] is None
+        written = capsys.readouterr().err
+        assert written.count("set but blank") == 1

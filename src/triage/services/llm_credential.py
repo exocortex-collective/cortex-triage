@@ -1,8 +1,6 @@
 """The one parse of LLM_API_KEY, shared by both of triage's LLM paths.
 
-It checks whether a key can be SENT, not what the key may reach: a valid key
-still reaches every model the proxy serves, cloud ones included. See
-triage-1780 for that, which this module does nothing about.
+It checks whether a key can be SENT, not what it may reach (triage-1780).
 
 A key that cannot legally be a header value is the dangerous case rather than
 merely the useless one: httpx raises LocalProtocolError and quotes the whole
@@ -12,10 +10,6 @@ column via _fail_job.
 """
 
 from __future__ import annotations
-
-from cortex_utils.logging import get_logger
-
-logger = get_logger(__name__)
 
 
 class InvalidAPIKey(ValueError):
@@ -29,10 +23,11 @@ class InvalidAPIKey(ValueError):
 def normalized_api_key(raw: str | None) -> str | None:
     """The key with surrounding whitespace removed, or None when there is none.
 
-    A blank value counts as none, and warns rather than raising. It holds no
-    key material to leak, and a compose `${VAR}` whose variable is absent
-    delivers "" -- so treating blank as fatal would crash-loop a keyless
-    deployment over a value that cannot hurt anyone.
+    A blank value counts as none rather than raising: it holds no key material
+    to leak, and a compose `${VAR}` whose variable is absent delivers "", so
+    treating blank as fatal would crash-loop a keyless deployment over a value
+    that cannot hurt anyone. Callers that run once report it; this function
+    does not log, so that repeated calls cannot spam.
 
     Raises:
         InvalidAPIKey: a value is configured that cannot be sent at all.
@@ -41,7 +36,6 @@ def normalized_api_key(raw: str | None) -> str | None:
         return None
     key = raw.strip()
     if not key:
-        logger.warning("LLM_API_KEY is set but blank; treating it as unset")
         return None
     # An allowlist. isprintable() rejects control characters including NUL,
     # isascii() rejects what would raise UnicodeEncodeError, and isspace()

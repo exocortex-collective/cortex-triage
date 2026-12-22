@@ -7,7 +7,6 @@ quoted in the exception message, which is how a key reaches a log.
 from __future__ import annotations
 
 import pytest
-import structlog
 
 from triage.services.llm_credential import InvalidAPIKey, normalized_api_key
 
@@ -29,13 +28,7 @@ class TestNormalizedApiKey:
         ids=["empty", "spaces", "newline-only", "tab-only"],
     )
     def test_blank_counts_as_unset(self, raw: str) -> None:
-        """Not fatal: blank carries no key material, and a compose ${VAR} with
-        no variable delivers "". Crash-looping over that would be worse.
-        """
-        with structlog.testing.capture_logs() as logs:
-            assert normalized_api_key(raw) is None
-
-        assert any(entry["log_level"] == "warning" for entry in logs)
+        assert normalized_api_key(raw) is None
 
     @pytest.mark.parametrize(
         "raw",

@@ -600,18 +600,14 @@ class TestAppleMerchantLLMAuth:
 
         assert sent[0]["headers"] == {"Authorization": "Bearer sk-padded"}
 
-    def test_a_blank_key_warns_rather_than_sending_an_empty_bearer(
+    def test_a_blank_key_sends_no_authorization_header(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """A 401 cannot say whether a credential was sent, so say it here."""
+        """Blank counts as unset here. The worker reports it once at startup;
+        warning from this leg would repeat on every receipt.
+        """
         sent = self._capture(monkeypatch, 200, "   ")
 
-        with structlog.testing.capture_logs() as logs:
-            _extract_apple_merchant(self.BODY)
+        _extract_apple_merchant(self.BODY)
 
         assert sent[0]["headers"] == {}
-        assert any(
-            "blank" in entry["event"]
-            for entry in logs
-            if entry["log_level"] == "warning"
-        )
