@@ -19,18 +19,16 @@ from triage.services.similarity import (
 
 @pytest.fixture(autouse=True)
 def _no_ambient_llm_endpoint(monkeypatch: pytest.MonkeyPatch) -> None:
-    """similarity reads LLM_URL at import, so a developer or CI runner with it
-    set made every Apple-receipt test post to that endpoint -- measured at 106s
-    against 0.79s, and it would have sent a real LLM_API_KEY there. Tests that
-    want the LLM leg set LLM_URL themselves, after this.
+    """similarity reads LLM_URL at import, so a runner with it set would make
+    every Apple-receipt test post to that endpoint and send it a real
+    LLM_API_KEY. Tests that want the LLM leg set LLM_URL themselves, after this.
     """
     monkeypatch.setattr(similarity, "LLM_URL", None)
     monkeypatch.setattr(similarity, "LLM_API_KEY", None)
     # A fresh logger per test. configure_logging() sets
     # cache_logger_on_first_use, so once a worker.main() test has run, this
     # module's logger binds to whichever LogCapture was active first and every
-    # later capture_logs() block sees nothing. Alphabetical collection hid it:
-    # 10 of 10 shuffled orderings failed.
+    # later capture_logs() block sees nothing.
     monkeypatch.setattr(similarity, "logger", structlog.get_logger())
 
 

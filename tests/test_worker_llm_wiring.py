@@ -118,13 +118,7 @@ class TestConfigDoesNotReprSecrets:
 
 
 class TestMainThreadsTheKey:
-    """main()'s own wiring, which no test reached before.
-
-    Three mutants survived the whole suite without this: the env read replaced
-    by None, `llm_api_key=` dropped from the Config call, and
-    `build_llm_client(config)` replaced by a bare `LLMClient(config.llm_url)`.
-    Each is a deploy that authenticates to nothing and looks healthy.
-    """
+    """main()'s own wiring, which no test reached before."""
 
     @staticmethod
     def _run_main(monkeypatch: pytest.MonkeyPatch, key: str | None) -> dict[str, Any]:
@@ -198,8 +192,6 @@ class TestMainThreadsTheKey:
         assert exit_info.value.code == 0
         assert seen["config"].llm_api_key is None
         assert seen["api_key"] is None
-        # Absent, not just present-when-blank: without this, dropping either
-        # conjunct of main()'s blank test survives the whole suite.
         assert "set but blank" not in capsys.readouterr().err
 
     def test_an_unsendable_key_exits_instead_of_running_unauthenticated(
