@@ -12,6 +12,7 @@ from collections.abc import Iterator
 from typing import Any
 from unittest.mock import MagicMock
 
+import httpx
 import psycopg2
 import pytest
 from cortex_utils.learning import enqueue_proposal_apply
@@ -102,6 +103,7 @@ def proposal_status(db: Any) -> str:
         ("add", "approved", "applied", "applied"),
         ("remove", "approved", "deferred", "deferred"),
         ("add", "rejected", "no-op (not approved)", "rejected"),
+        ("add", "applied", "no-op (not approved)", "applied"),
     ],
 )
 def test_drain_finishes_the_job_and_the_proposal(
@@ -113,6 +115,14 @@ def test_drain_finishes_the_job_and_the_proposal(
     assert job(db)[0] == "completed"
     assert proposal_status(db) == final
     assert bot._http.post.called is (outcome == "applied")
+
+
+def test_a_job_whose_proposal_is_gone_is_completed(db: Any) -> None:
+    pid = add_job(db)
+    with db.cursor() as cur:
+        cur.execute("DELETE FROM rule_proposals")
+    assert make_bot()._drain_apply_jobs() == [(pid, "no-op (not approved)")]
+    assert job(db)[0] == "completed"
 
 
 def test_a_failing_apply_is_retried_and_then_marked_failed(db: Any) -> None:
@@ -138,7 +148,7 @@ def test_a_batch_is_drained_past_a_failing_job(db: Any) -> None:
     pids = [add_job(db), add_job(db)]
     bot = make_bot()
     bot._http.post.side_effect = [
-        MagicMock(status_code=500, text=""),
+        httpx.ConnectError("gateway down"),
         MagicMock(status_code=201),
     ]
     assert bot._drain_apply_jobs() == [(pids[0], "pending"), (pids[1], "applied")]
