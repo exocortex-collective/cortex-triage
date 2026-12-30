@@ -20,7 +20,7 @@ from __future__ import annotations
 import asyncio
 import os
 import signal
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from enum import Enum
@@ -31,12 +31,9 @@ import psycopg2
 from cortex_utils.learning import (
     APPLY_QUEUE,
     REMOVE,
-    ApplyJob,
     RuleProposal,
     active_label_prefix,
     approve_proposal,
-    claim_proposal_apply_jobs,
-    complete_apply_job,
     enqueue_proposal_apply,
     ensure_learning_schema,
     ensure_proposals_schema,
@@ -52,8 +49,13 @@ from cortex_utils.learning import (
 )
 from cortex_utils.logging import configure_logging, get_logger
 from cortex_utils.metrics import start_metrics_server
-from cortex_utils.queue import ensure_queue_schema
-from cortex_utils.queue.retry import fail_or_retry
+from cortex_utils.queue import (
+    claim,
+    complete,
+    ensure_queue_schema,
+    fail_or_retry,
+    worker_identity,
+)
 from discord.ext import commands, tasks
 
 configure_logging(service_name="teach-bot", level=os.getenv("LOG_LEVEL", "INFO"))
@@ -68,6 +70,7 @@ APPLY_ACTOR = "teach-bot"
 # Mappings are keyed on a specific sender, so they belong in the priority list
 # (O(1), overrides rules) — the "direct email filter" path, not a rule sweep.
 APPLY_MAPPING_TYPE = "priority"
+APPLY_VISIBILITY_TIMEOUT_MIN = 10
 
 
 def _require(name: str) -> str:
@@ -194,6 +197,7 @@ class TeachBot(commands.Bot):
         self.apply_task.change_interval(seconds=config.apply_interval_seconds)
         # Sync client; apply runs in a worker thread via asyncio.to_thread.
         self._http = httpx.Client(timeout=30.0)
+        self._claim_token = worker_identity("teach-bot")
 
     # --- DB (blocking; called via asyncio.to_thread from async contexts) ---
 
@@ -318,51 +322,64 @@ class TeachBot(commands.Bot):
         """Claim ready apply jobs and process each. Returns (proposal_id,
         outcome) pairs for logging."""
         with self._db_connection() as conn:
-            self._reclaim_stale_apply_jobs(conn)
-            jobs = claim_proposal_apply_jobs(conn, limit=self.config.apply_batch_limit)
-        return [(job.proposal_id, self._apply_one(job)) for job in jobs]
-
-    def _reclaim_stale_apply_jobs(self, conn: psycopg2.extensions.connection) -> None:
-        """Return apply jobs stuck in 'processing' (bot crashed mid-apply) to
-        'pending' so they retry. The apply itself is idempotent (POST→409→PUT)."""
-        with conn.cursor() as cur:
-            cur.execute(
-                "UPDATE queue SET status = 'pending', claimed_at = NULL, "
-                "claimed_by = NULL "
-                "WHERE queue_name = %s AND status = 'processing' "
-                "AND claimed_at < NOW() - INTERVAL '10 minutes'",
-                (APPLY_QUEUE,),
+            jobs = claim(
+                conn,
+                APPLY_QUEUE,
+                worker=self._claim_token,
+                limit=self.config.apply_batch_limit,
+                visibility_timeout_min=APPLY_VISIBILITY_TIMEOUT_MIN,
             )
+        outcomes = []
+        for job in jobs:
+            proposal_id = int(job["payload"]["proposal_id"])
+            outcomes.append((proposal_id, self._apply_one(job["id"], proposal_id)))
+        return outcomes
 
-    def _apply_one(self, job: ApplyJob) -> str:
-        """Process one apply job in its own transaction. On a transient failure
-        the job is retried (or finally failed) via ``fail_or_retry``."""
+    def _finish(
+        self, job_id: int, record: Callable[[psycopg2.extensions.connection], object]
+    ) -> bool:
+        """Record the proposal's outcome and complete its job, or neither.
+
+        False if another worker has since claimed the job; that worker redoes
+        the apply, which is idempotent (POST→409→PUT).
+        """
         with self._db_connection() as conn:
-            proposal = get_proposal_by_id(conn, job.proposal_id)
+            record(conn)
+            held = complete(conn, job_id, self._claim_token, commit=False)
+            if not held:
+                conn.rollback()
+            return held
+
+    def _apply_one(self, job_id: int, proposal_id: int) -> str:
+        """Process one apply job. On a transient failure the job is retried (or
+        finally failed) via ``fail_or_retry``. "stale" means the claim was lost
+        and nothing was recorded."""
+        with self._db_connection() as conn:
+            proposal = get_proposal_by_id(conn, proposal_id)
         # Only approved proposals have work to do; anything else (already
         # applied/deferred by a duplicate job, or rejected) just closes the job.
         if proposal is None or proposal.status != "approved":
-            with self._db_connection() as conn:
-                complete_apply_job(conn, job.job_id)
-            return "no-op (not approved)"
+            held = self._finish(job_id, lambda conn: None)
+            return "no-op (not approved)" if held else "stale"
 
         try:
             if proposal.direction == REMOVE:
                 # A "stop labeling as X" signal has no clean auto-action; record
                 # it for manual handling. (Archiving is captured on the add side
                 # via the mapping's archive flag.)
-                with self._db_connection() as conn:
-                    mark_proposal_deferred(
+                held = self._finish(
+                    job_id,
+                    lambda conn: mark_proposal_deferred(
                         conn, proposal.id, "remove — recorded for manual handling"
-                    )
-                    complete_apply_job(conn, job.job_id)
-                return "deferred"
+                    ),
+                )
+                return "deferred" if held else "stale"
 
             self._apply_add(proposal)
-            with self._db_connection() as conn:
-                mark_proposal_applied(conn, proposal.id)
-                complete_apply_job(conn, job.job_id)
-            return "applied"
+            held = self._finish(
+                job_id, lambda conn: mark_proposal_applied(conn, proposal.id)
+            )
+            return "applied" if held else "stale"
         except Exception as exc:
             logger.error(
                 f"Failed to apply proposal {proposal.id} "
@@ -370,7 +387,10 @@ class TeachBot(commands.Bot):
                 exc_info=True,
             )
             with self._db_connection() as conn:
-                result = fail_or_retry(conn, job.job_id, exc, job.max_attempts)
+                # Commits on its own, so a crash before the next line leaves the
+                # job failed and the proposal still approved: resubmitting the
+                # job then applies it.
+                result = fail_or_retry(conn, job_id, exc, self._claim_token)
                 if result == "failed":
                     mark_proposal_failed(conn, proposal.id, str(exc)[:1000])
             return result
