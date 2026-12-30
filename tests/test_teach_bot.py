@@ -55,7 +55,6 @@ def make_bot() -> TeachBot:
         apply_batch_limit=20,
     )
     bot._http = MagicMock()
-    bot._claim_token = "test-worker"
     return bot
 
 

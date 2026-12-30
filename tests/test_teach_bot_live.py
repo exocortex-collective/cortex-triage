@@ -16,6 +16,7 @@ import psycopg2
 import pytest
 from cortex_utils.learning import enqueue_proposal_apply
 
+import triage.services.teach_bot as tb
 from triage.services.teach_bot import TeachBot, TeachConfig
 
 DSN = os.environ.get("CORTEX_TEST_DSN")
@@ -27,20 +28,21 @@ pytestmark = pytest.mark.skipif(
 SCHEMA = f"t_teach_{uuid.uuid4().hex[:8]}"  # reviewers share one Postgres
 
 
-def make_bot(token: str = "bot-a") -> TeachBot:
-    bot = TeachBot.__new__(TeachBot)
-    bot.config = TeachConfig(
-        token="t",
-        channel_id=1,
-        db_params={"dsn": DSN or "", "options": f"-c search_path={SCHEMA}"},
-        poll_interval_seconds=60,
-        gateway_url="http://gw",
-        apply_interval_seconds=30,
-        apply_batch_limit=20,
+def make_bot() -> TeachBot:
+    bot = TeachBot(
+        TeachConfig(
+            token="t",
+            channel_id=1,
+            db_params={"dsn": DSN or "", "options": f"-c search_path={SCHEMA}"},
+            poll_interval_seconds=60,
+            gateway_url="http://gw",
+            apply_interval_seconds=30,
+            apply_batch_limit=20,
+        )
     )
+    bot._http.close()
     bot._http = MagicMock()
     bot._http.post.return_value = MagicMock(status_code=201)
-    bot._claim_token = token
     return bot
 
 
@@ -132,21 +134,59 @@ def test_a_failing_apply_is_retried_and_then_marked_failed(db: Any) -> None:
     assert proposal_status(db) == "failed"
 
 
-@pytest.mark.parametrize("status_code", [201, 500])
-def test_a_lost_claim_records_nothing(db: Any, status_code: int) -> None:
-    """Another worker takes the job while this one is calling the Gateway."""
-    pid = add_job(db)
+def test_a_batch_is_drained_past_a_failing_job(db: Any) -> None:
+    pids = [add_job(db), add_job(db)]
     bot = make_bot()
+    bot._http.post.side_effect = [
+        MagicMock(status_code=500, text=""),
+        MagicMock(status_code=201),
+    ]
+    assert bot._drain_apply_jobs() == [(pids[0], "pending"), (pids[1], "applied")]
 
-    def stolen_mid_apply(*_a: object, **_k: object) -> MagicMock:
+
+def test_an_unrecorded_outcome_leaves_the_job_for_retry(
+    db: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pid = add_job(db)
+    monkeypatch.setattr(
+        tb, "mark_proposal_applied", MagicMock(side_effect=RuntimeError("boom"))
+    )
+    assert make_bot()._drain_apply_jobs() == [(pid, "pending")]
+    assert job(db) == ("pending", 1, None)
+    assert proposal_status(db) == "approved"
+
+
+@pytest.mark.parametrize(
+    ("direction", "status", "status_code"),
+    [
+        ("add", "approved", 201),
+        ("add", "approved", 500),
+        ("remove", "approved", 201),
+        ("add", "rejected", 201),
+    ],
+)
+def test_a_lost_claim_records_nothing(
+    db: Any,
+    monkeypatch: pytest.MonkeyPatch,
+    direction: str,
+    status: str,
+    status_code: int,
+) -> None:
+    """Another worker takes the job while this one is working on it."""
+    pid = add_job(db, direction, status)
+    lookup = tb.get_proposal_by_id
+
+    def stolen_after_lookup(conn: Any, proposal_id: int) -> Any:
         with db.cursor() as cur:
             cur.execute("UPDATE queue SET claimed_by = 'bot-b'")
-        return MagicMock(status_code=status_code, text="")
+        return lookup(conn, proposal_id)
 
-    bot._http.post.side_effect = stolen_mid_apply
+    monkeypatch.setattr(tb, "get_proposal_by_id", stolen_after_lookup)
+    bot = make_bot()
+    bot._http.post.return_value = MagicMock(status_code=status_code, text="")
     assert bot._drain_apply_jobs() == [(pid, "stale")]
     assert job(db) == ("processing", 0, "bot-b")
-    assert proposal_status(db) == "approved"
+    assert proposal_status(db) == status
 
 
 def test_a_dead_bots_claim_is_recovered_and_counted(db: Any) -> None:

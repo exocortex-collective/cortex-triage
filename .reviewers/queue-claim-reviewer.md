@@ -8,7 +8,7 @@ verification: mixed
 
 **What to flag**
 1. Any `UPDATE queue SET status = 'pending'` that does not also set `claimed_by = NULL` (and `claimed_at`) before WHERE. Also update `EXPECTED` counts in `tests/test_claim_token_reset.py`: a count going UP needs the guard.
-2. `complete(...)` / `fail_or_retry(...)` called without the worker's claim token, or `retry.fail_or_retry` imported in any of them where `ops.fail_or_retry` (which matches the claim) is meant.
+2. `complete(...)` / `fail_or_retry(...)` called without the worker's claim token, or `retry.fail_or_retry` imported in worker.py, labeling_worker.py or teach_bot.py where `ops.fail_or_retry` (which matches the claim) is meant.
 3. New hand-written claim CTE where `ops.claim()` fits; a claim that sets `claimed_at` but not `claimed_by`.
 4. A handler path (return/continue/except) that leaves a claimed job neither completed, failed nor retried.
 5. Ignoring the False return of `complete()` (claim lost) as success.

@@ -70,7 +70,6 @@ APPLY_ACTOR = "teach-bot"
 # Mappings are keyed on a specific sender, so they belong in the priority list
 # (O(1), overrides rules) — the "direct email filter" path, not a rule sweep.
 APPLY_MAPPING_TYPE = "priority"
-# How long a dead bot's claims wait before another drain takes them back.
 APPLY_VISIBILITY_TIMEOUT_MIN = 10
 
 
