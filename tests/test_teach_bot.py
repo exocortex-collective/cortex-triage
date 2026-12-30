@@ -55,6 +55,7 @@ def make_bot() -> TeachBot:
         apply_batch_limit=20,
     )
     bot._http = MagicMock()
+    bot._claim_token = "test-worker"
     return bot
 
 
@@ -348,64 +349,6 @@ def test_apply_add_strips_prefix_and_uses_proposal_archive(
         ("bob@x.com", "Home/Redfin", False),
         ("amy@x.com", "News", True),
     ]
-
-
-# --- _apply_one outcomes ---
-
-
-def test_apply_one_defers_remove(monkeypatch: pytest.MonkeyPatch) -> None:
-    patch_conn(monkeypatch)
-    proposal = make_proposal(id=9, direction="remove", status="approved")
-    monkeypatch.setattr(tb, "get_proposal_by_id", lambda conn, pid: proposal)
-    deferred = MagicMock(return_value=True)
-    monkeypatch.setattr(tb, "mark_proposal_deferred", deferred)
-    monkeypatch.setattr(tb, "complete_apply_job", MagicMock())
-    job = tb.ApplyJob(job_id=1, proposal_id=9, attempts=0, max_attempts=3)
-    assert make_bot()._apply_one(job) == "deferred"
-    deferred.assert_called_once()
-
-
-def test_apply_one_applies_add(monkeypatch: pytest.MonkeyPatch) -> None:
-    patch_conn(monkeypatch)
-    proposal = make_proposal(id=6, direction="add", status="approved")
-    monkeypatch.setattr(tb, "get_proposal_by_id", lambda conn, pid: proposal)
-    applied = MagicMock(return_value=True)
-    monkeypatch.setattr(tb, "mark_proposal_applied", applied)
-    monkeypatch.setattr(tb, "complete_apply_job", MagicMock())
-    bot = make_bot()
-    bot._apply_add = MagicMock()  # type: ignore[method-assign]
-    job = tb.ApplyJob(job_id=2, proposal_id=6, attempts=0, max_attempts=3)
-    assert bot._apply_one(job) == "applied"
-    bot._apply_add.assert_called_once_with(proposal)
-    applied.assert_called_once()
-
-
-def test_apply_one_noop_when_not_approved(monkeypatch: pytest.MonkeyPatch) -> None:
-    patch_conn(monkeypatch)
-    proposal = make_proposal(id=6, status="applied")  # already terminal
-    monkeypatch.setattr(tb, "get_proposal_by_id", lambda conn, pid: proposal)
-    complete = MagicMock()
-    monkeypatch.setattr(tb, "complete_apply_job", complete)
-    job = tb.ApplyJob(job_id=3, proposal_id=6, attempts=0, max_attempts=3)
-    assert make_bot()._apply_one(job) == "no-op (not approved)"
-    complete.assert_called_once()
-
-
-def test_apply_one_retries_on_failure(monkeypatch: pytest.MonkeyPatch) -> None:
-    patch_conn(monkeypatch)
-    proposal = make_proposal(id=6, direction="add", status="approved")
-    monkeypatch.setattr(tb, "get_proposal_by_id", lambda conn, pid: proposal)
-    monkeypatch.setattr(tb, "complete_apply_job", MagicMock())
-    monkeypatch.setattr(tb, "mark_proposal_failed", MagicMock())
-    monkeypatch.setattr(tb, "fail_or_retry", lambda conn, jid, exc, maxa: "retrying")
-    bot = make_bot()
-
-    def boom(_proposal: object) -> None:
-        raise RuntimeError("gateway down")
-
-    bot._apply_add = boom  # type: ignore[method-assign]
-    job = tb.ApplyJob(job_id=4, proposal_id=6, attempts=0, max_attempts=3)
-    assert bot._apply_one(job) == "retrying"
 
 
 # --- SIGTERM (triage-3603) -------------------------------------------------

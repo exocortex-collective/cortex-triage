@@ -9,11 +9,8 @@ the token affirmatively vouches for the wrong claimant.
 Reproduced against a live Postgres before this was fixed: complete() returned
 True and the row went 'completed' while the second worker still held it.
 
-Covers the stale resets in worker/labeling_worker/teach_bot and labeling
-worker's repair re-enqueue, which is not a stale reset but makes a row claimable
-again the same way. Source assertions rather than live ones -- triage has no
-Postgres test layer, and the invariant is cheap to state and expensive to
-rediscover.
+Covers labeling worker's repair re-enqueue, and any hand-written reset that
+appears in a worker ported to ops.claim().
 """
 
 import re
@@ -32,9 +29,8 @@ TO_PENDING = re.compile(r"UPDATE queue\s+SET status = 'pending'.*?(?=WHERE)", re
 # DOWN is the port landing; a count going UP needs the guard.
 # labeling_worker keeps 1: the repair re-enqueue mutates the payload as it
 # re-pends, which no library call does, so it stays hand-written and stays
-# guarded here. teach_bot keeps 1 for its own stale reset -- its claim lives in
-# cortex_utils.learning.apply and is tracked as cortex-xluv.
-EXPECTED = {"worker.py": 0, "labeling_worker.py": 1, "teach_bot.py": 1}
+# guarded here.
+EXPECTED = {"worker.py": 0, "labeling_worker.py": 1, "teach_bot.py": 0}
 
 
 @pytest.mark.parametrize("name,count", sorted(EXPECTED.items()))
